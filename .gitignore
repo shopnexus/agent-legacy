@@ -7,3 +7,4 @@ iam
 pnpm-lock.yaml
 pnpm-workspace.yaml
 tmp
+.worktrees/
