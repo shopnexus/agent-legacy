@@ -70,8 +70,9 @@ async function main() {
     await refused(withoutGateway, 400, 'bad_request');
     await refused({ ...body, gateway: { ...GATEWAY, key: '' } }, 400, 'bad_request');
     await refused({ ...body, gateway: { ...GATEWAY, model: 'claude-sonnet-5-5' } }, 400, 'bad_request');
-    await refused({ ...body, gateway: { ...GATEWAY, price: { input: -1, output: 0 } } }, 400, 'bad_request');
-    await refused({ ...body, gateway: { ...GATEWAY, price: undefined } }, 400, 'bad_request');
+    await refused({ ...body, gateway: { ...GATEWAY, prices: { ...GATEWAY.prices, [GATEWAY.model]: { input: -1, output: 0 } } } }, 400, 'bad_request');
+    await refused({ ...body, gateway: { ...GATEWAY, prices: undefined } }, 400, 'bad_request');
+    await refused({ ...body, gateway: { ...GATEWAY, prices: { 'openrouter/anthropic/claude-sonnet-5.5': { input: 0, output: 0 } } } }, 400, 'bad_request');
 
     FeatureFlags.setAgentEnabled(false);
     await refused(body, 503, 'agent_unavailable');

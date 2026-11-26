@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { Agent } from '@strands-agents/sdk';
 import { LlmService } from '../src/llm/llm.service';
-import { costOf, durationMs, gatewayFetch, readGatewayHeaders, readUsage, retryAfterMs } from '../src/llm/gateway-fetch';
+import { costOf, durationMs, gatewayFetch, priceOf, readGatewayHeaders, readUsage, retryAfterMs } from '../src/llm/gateway-fetch';
 import { isBudgetError } from '../src/llm/budget';
 import { Secret } from '../src/observability/error-details';
 import { config } from '../src/config';
@@ -64,6 +64,13 @@ async function main() {
   assert.equal(costOf(tokens, { input: 2e-6, output: 1e-5, cache_read: 2e-7, cache_write: 2.5e-6 }), 0.00465);
   assert.equal(costOf(tokens, { input: 2e-6, output: 1e-5, cache_read: null, cache_write: null }), 0.008);
   assert.equal(costOf({ input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 }, { input: 1, output: 1, cache_read: null, cache_write: null }), 0);
+
+  // The served route's price, else the run's model's (not matched, so the runner warns).
+  const prices = { 'upstream/claude-haiku-5-5': { input: 1e-6, output: 5e-6, cache_read: null, cache_write: null },
+    'openrouter/anthropic/claude-haiku-5.5': { input: 2e-6, output: 6e-6, cache_read: null, cache_write: null } };
+  assert.deepEqual(priceOf(prices, 'upstream/claude-haiku-5-5', 'openrouter/anthropic/claude-haiku-5.5'), { price: prices['openrouter/anthropic/claude-haiku-5.5'], matched: true });
+  assert.deepEqual(priceOf(prices, 'upstream/claude-haiku-5-5', 'openrouter/other'), { price: prices['upstream/claude-haiku-5-5'], matched: false });
+  assert.deepEqual(priceOf(prices, 'upstream/claude-haiku-5-5'), { price: prices['upstream/claude-haiku-5-5'], matched: true }, 'no headers: the run\'s model');
 
   // Headers: a fallback is a served model other than the one requested, or Bifrost's own flag.
   const headers = (h: Record<string, string>) => ({ get: (k: string) => h[k] ?? null });

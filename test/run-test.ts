@@ -398,8 +398,8 @@ async function providerHeaders() {
     const run = h.start();
     await run.done;
     const usage = run.bodies('usage');
-    // Cost is tokens × the run's price: cache reads at their own price, cache writes (null) at the input price.
-    assert.deepEqual(usage.map(u => [u.provider, u.cost_usd]), [['upstream', 0.0022], ['openrouter', 0.000818]]);
+    // Cost is tokens × the served route's price: cache prices when given, else the input price; the fallback at its own price.
+    assert.deepEqual(usage.map(u => [u.provider, u.cost_usd]), [['upstream', 0.0022], ['openrouter', 0.0039]]);
     assert.equal(typeof usage[0].first_token_ms, 'number');
     assert.deepEqual(usage.map(u => [u.input_tokens, u.cache_read_tokens, u.cache_write_tokens, u.output_tokens]), [[10, 0, 990, 20], [60, 990, 150, 20]],
       'input_tokens is the prompt less cache reads and writes');
@@ -407,7 +407,7 @@ async function providerHeaders() {
     assert.deepEqual(run.bodies('model.switched'), [{ from_provider: 'upstream', to_provider: 'openrouter', from_model: 'claude-sonnet-5-5',
       to_model: 'anthropic/claude-sonnet-5.5', reason: 'fallback' }]);
     const end = run.end().usage;
-    assert.equal(end.cost_usd, 0.003018);
+    assert.equal(end.cost_usd, 0.0061);
     assert.deepEqual([end.input_tokens, end.cache_read_tokens, end.cache_write_tokens, end.output_tokens], [70, 990, 1140, 40]);
     assert.equal(end.provider, 'openrouter');
     assert.equal(typeof end.first_token_ms, 'number');

@@ -1,7 +1,16 @@
 import { isBudgetError } from './budget';
 
-/** The run's model route and price, as the server sends them in `gateway`. */
+/** One model's price in USD per token, as the server sends it in `gateway.prices`. */
 export interface GatewayPrice { input: number; output: number; cache_read: number | null; cache_write: number | null }
+
+/**
+ * The price of the route that served a call (`provider/model`), else the
+ * run's model's price; `matched` is false when it had to fall back.
+ */
+export function priceOf(prices: Readonly<Record<string, GatewayPrice>>, model: string, route?: string): { price: GatewayPrice; matched: boolean } {
+  const own = route ? prices[route] : undefined;
+  return own ? { price: own, matched: true } : { price: prices[model], matched: !route };
+}
 
 /** What Bifrost says about one model response in its headers. */
 export interface GatewayResponse {
@@ -44,7 +53,7 @@ export function readUsage(usage: unknown): PromptUsage | undefined {
 }
 
 /**
- * A call's cost from its tokens and the run's price. Bifrost returns no cost.
+ * A call's cost from its tokens and its route's price. Bifrost returns no cost.
  * Cache reads and writes use their own price, else the input price.
  */
 export function costOf(u: { input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number }, price: GatewayPrice): number {

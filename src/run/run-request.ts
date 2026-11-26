@@ -40,11 +40,12 @@ const gateway = z.object({
   key: z.string().min(1).max(512),
   model: route,
   fallbacks: z.array(route).max(10).default([]),
-  price: z.object({ input: usdPerToken, output: usdPerToken, cache_read: usdPerToken.nullish(), cache_write: usdPerToken.nullish() }),
-});
+  // Keyed by provider/model: the model and every fallback.
+  prices: z.record(route, z.object({ input: usdPerToken, output: usdPerToken, cache_read: usdPerToken.nullish(), cache_write: usdPerToken.nullish() })),
+}).refine(g => Object.prototype.hasOwnProperty.call(g.prices, g.model));
 
-/** The run's Bifrost route: its virtual key (never logged), model, fallbacks and price. */
-export interface Gateway { key: Secret; model: string; fallbacks: string[]; price: GatewayPrice }
+/** The run's Bifrost route: its virtual key (never logged), model, fallbacks and the price of each. */
+export interface Gateway { key: Secret; model: string; fallbacks: string[]; prices: Record<string, GatewayPrice> }
 
 const steer = z.object({ steer_id: z.string().min(1).max(64), text: z.string() });
 
@@ -111,11 +112,12 @@ export function parseRunRequest(value: unknown): RunRequest {
     state = b.state as unknown as RunState;
   } else if (!b.question.trim()) throw AgentError.badRequest();
   const g = b.gateway;
-  const price = { input: g.price.input, output: g.price.output, cache_read: g.price.cache_read ?? null, cache_write: g.price.cache_write ?? null };
+  const prices = Object.fromEntries(Object.entries(g.prices).map(([route, p]) =>
+    [route, { input: p.input, output: p.output, cache_read: p.cache_read ?? null, cache_write: p.cache_write ?? null }]));
   return {
     turn_id: b.turn_id, conversation_id: b.conversation_id, member: b.member, mode: b.mode, question: b.question,
     subject: b.subject ?? undefined, mentions: b.mentions ?? [], agent_config: agentConfig,
-    gateway: { key: new Secret(g.key), model: g.model, fallbacks: g.fallbacks, price }, skill: b.skill ?? undefined, history: b.history,
+    gateway: { key: new Secret(g.key), model: g.model, fallbacks: g.fallbacks, prices }, skill: b.skill ?? undefined, history: b.history,
     state, steers: b.steers, answers: b.answers ?? undefined, documents: b.documents, control_after: b.control_after,
   };
 }

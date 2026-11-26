@@ -18,9 +18,10 @@ export const CONVERSATION = '22222222-2222-4222-8222-222222222222';
 export const TICKET = '33333333-3333-4333-8333-333333333333';
 export const ACCOUNT = '44444444-4444-4444-8444-444444444444';
 export const ORDER = '55555555-5555-4555-8555-555555555555';
-/** The run's gateway as the server sends it: a virtual key, the agent's model and its price. */
+/** The run's gateway as the server sends it: a virtual key, the agent's model, a fallback and their prices. */
 export const GATEWAY = { key: 'sk-bf-test-run-key-0001', model: 'upstream/claude-sonnet-5-5', fallbacks: ['openrouter/anthropic/claude-sonnet-5.5'],
-  price: { input: 2e-6, output: 1e-5, cache_read: 2e-7, cache_write: null } };
+  prices: { 'upstream/claude-sonnet-5-5': { input: 2e-6, output: 1e-5, cache_read: 2e-7, cache_write: null },
+    'openrouter/anthropic/claude-sonnet-5.5': { input: 3e-6, output: 1.5e-5 } } };
 
 export const baseTools = (executed: string[] = []): FakeTool[] => [
   { name: 'ticket_get', title: 'Ticket', fields: ['ticket_id'], run: ({ ticket_id }) => { executed.push('ticket_get'); return { id: ticket_id, kind: 'not_received', status: 'open', opened_at: '2026-11-17T02:00:00Z',

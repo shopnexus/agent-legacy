@@ -7,7 +7,7 @@ The agent has no tool that changes data; members carry out every action in the c
 ## Runtime flow
 
 1. `ServiceTokenGuard` compares the bearer token with `AGENT_SERVICE_TOKEN` in constant time. A missing or wrong token gets 401. An empty `AGENT_SERVICE_TOKEN` refuses every request.
-2. The kill switches (`FEATURE_ALL_AGENT`, `FEATURE_LLM`) refuse a run with 503, and a malformed body, `agent_config` or `gateway`, or a missing `gateway`, gets 400. Both happen before the stream starts.
+2. The kill switches (`FEATURE_ALL_AGENT`, `FEATURE_LLM`) refuse a run with 503, and a malformed body, `agent_config` or `gateway`, a missing `gateway`, or `gateway.prices` without `gateway.model`, gets 400. Both happen before the stream starts.
 3. The response is `200` with `Content-Type: application/x-ndjson`. Each line is written and flushed as the run goes. If server closes the request, the segment aborts.
 4. A new MCP client connects to `MCP_SERVER_URL` for the segment with `Authorization: Bearer AGENT_MCP_TOKEN` and `X-Console-Member`, so server checks the member on every tool call. Only tools the server marks `readOnlyHint` and that `agent_config.tools` allows are given to the agent. Each call has a time limit and is retried on a timeout or a dropped connection.
 5. The agent calls Bifrost at `GATEWAY_BASE_URL` with the request's `gateway`: its virtual key as the bearer, `gateway.model` as the model and `gateway.fallbacks` as Bifrost's fallbacks. The key, the model, its budget and rate limits belong to the server's agent settings; the agent keeps no key of its own. The system prompt is the built-in prompt (role, subject, the records the conversation mentions, the moderation and support rules), the output-tool rules, `agent_config.instructions` and the skill's prompt when the request names one.
@@ -35,7 +35,9 @@ The agent has no tool that changes data; members carry out every action in the c
     "key": "sk-bf-…",                                  // the console agent's Bifrost virtual key; never logged or stored
     "model": "upstream/claude-sonnet-5-5",             // provider/model
     "fallbacks": [],                                   // provider/model, tried in order
-    "price": { "input": 2e-6, "output": 1e-5, "cache_read": null, "cache_write": null }   // USD per token; null is the input price
+    "prices": {                                        // USD per token, by provider/model: the model (required) and each fallback
+      "upstream/claude-sonnet-5-5": { "input": 2e-6, "output": 1e-5, "cache_read": null, "cache_write": null }   // null or absent is the input price
+    }
   },
   "skill": { "id": "uuid", "name": "...", "prompt": "..." },   // optional
   "history": [ ],                                      // new: prior terminal turns, oldest first
@@ -146,7 +148,7 @@ A `FAILED` or `TIMED_OUT` turn is continuable when it is the conversation's late
 - A 429 from Bifrost (`X-Bifrost-Error-Type: policy_rate_limited`, or an upstream's 429 that is not a spent quota) is waited out at the fetch boundary. Bifrost sends no Retry-After, so the wait is `x-bifrost-retry-after-ms`, `retry-after-ms` or `retry-after` when an upstream gave one, else the longest window in the message ("resets every 1m"), else 60 s. A `rate.waiting {until}` event is written and the same request goes again. A run waits at most three times and at most 90 s each; Stop now and the deadline end a wait.
 - A 402 (`policy_budget_exceeded`, the agent's monthly budget, or an upstream out of credit) is a spent budget: it is not retried and the segment ends `FAILED` with `agent_budget`.
 - Bifrost's response headers (`client.extra_fields_placement: "headers"`) give each call's provider (`x-bifrost-routing-info-provider`) and model (`x-bifrost-resolved-model`). A call fell back when the model or provider that served it differs from the one requested (`x-bifrost-routing-info-requested-*`), or Bifrost flags it (`x-bifrost-routing-info-is-fallback`, `x-bifrost-fallback-index`). `model.switched` is written when a call falls back to another model, or a later call is served by another model than the last.
-- Bifrost returns no cost, so each call's `cost_usd` is its tokens × `gateway.price`: uncached input and output at their prices, cache reads and writes at theirs, or at the input price when null. A fallback is priced at the run's price too. The end line's `usage` sums every segment: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `first_token_ms` (the turn's first call) and `provider` (the last).
+- Bifrost returns no cost, so each call's `cost_usd` is its tokens × the price in `gateway.prices` of the route that served it (provider and resolved model from the headers): uncached input and output at their prices, cache reads and writes at theirs, or at the input price when null. A route with no entry is priced as `gateway.model`, with a `route_unpriced` warning once per segment. The end line's `usage` sums every segment: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `first_token_ms` (the turn's first call) and `provider` (the last).
 - `input_tokens` is uncached input: the prompt less cache reads and writes. Every count is read off the streamed response's `usage`, which Bifrost puts on the `finish_reason` chunk, where the Strands OpenAI provider does not look (`prompt_tokens_details.cached_tokens` and `cache_write_tokens` or `cache_creation_tokens`, or Anthropic's `cache_read_input_tokens` and `cache_creation_input_tokens`). `context.meter` counts the whole prompt.
 - Prompt caching for the `upstream/claude-*` models is the upstream's own: it caches the prompt prefix (tools, system prompt, messages) with a breakpoint at the end of each request, so a run's next call and the next turn read what the last call wrote. The agent sends no `cache_control`. `npm run test:live-cache` checks it against a Bifrost.
 
@@ -168,7 +170,7 @@ server stores each event as `{seq, type, at, …body}` and serves it to the cons
 | `text.delta` | `delta`; deltas are merged about every 120 ms or 400 characters |
 | `block` | `block`: one answer block |
 | `clarify` | `questions` |
-| `usage` | `input_tokens` (uncached), `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (tokens × `gateway.price`), `provider` (Bifrost's provider name), `first_token_ms` |
+| `usage` | `input_tokens` (uncached), `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (tokens × the served route's price), `provider` (Bifrost's provider name), `first_token_ms` |
 | `steer.read` | `steer_id`, `step_id` (the open step, or null), `step_number` |
 | `turn.pausing` | `steps_done`, `reason` (`member`, `stop_now`) |
 | `turn.paused` | `steps_done`, `reason` |
@@ -216,7 +218,7 @@ See `.env.example` and `src/config.ts` for every setting.
 | `AGENT_TOOL_OUTPUT_CAP` | 20000 | Tool output kept in context; the rest pages through `read_output` |
 | `FEATURE_ALL_AGENT`, `FEATURE_LLM` | on | `false` refuses every run with 503 |
 | `CLI_MEMBER_ID`, `CLI_MEMBER_ROLE` | empty, `moderator` | The member `npm run chat` asks as |
-| `CLI_GATEWAY_KEY`, `CLI_GATEWAY_MODEL` | empty, `upstream/claude-sonnet-5-5` | The virtual key and model `npm run chat` sends as its `gateway` (price zero) |
+| `CLI_GATEWAY_KEY`, `CLI_GATEWAY_MODEL` | empty, `upstream/claude-sonnet-5-5` | The virtual key and model `npm run chat` sends as its `gateway` (prices zero) |
 
 `agent_config` is `{id?, name?, instructions?, instructions_version?, tools?: string[], limits?: {deadline_s (10 to 300), max_model_calls, context_window, tool_timeout_s, tool_attempts, max_tokens}}`. Unknown keys (the old `alias` among them) are dropped; a value out of range is 400. Without `MCP_SERVER_URL` or `AGENT_MCP_TOKEN` every run ends `FAILED` with `agent_unavailable`.
 
@@ -233,7 +235,7 @@ npm run start:dev
 npm run chat -- "Có bao nhiêu ticket đang mở?"
 ```
 
-The server sends the console agent's key, model, fallbacks and price with every run; its reconciler creates the key in Bifrost. `npm run chat` posts one `new` run to the agent on `PORT` as `CLI_MEMBER_ID` and prints its events and end line. It calls the real model and MCP, which may cost money. Without server's control endpoint the polls fail and the run goes on without pause, stop or steering.
+The server sends the console agent's key, model, fallbacks and prices with every run; its reconciler creates the key in Bifrost. `npm run chat` posts one `new` run to the agent on `PORT` as `CLI_MEMBER_ID` and prints its events and end line. It calls the real model and MCP, which may cost money. Without server's control endpoint the polls fail and the run goes on without pause, stop or steering.
 
 ```bash
 curl -N -X POST http://localhost:3000/runs \
@@ -241,7 +243,7 @@ curl -N -X POST http://localhost:3000/runs \
   -d '{"turn_id":"0193a3b0-0000-7000-8000-0000000000a1","conversation_id":"0193a3b0-0000-7000-8000-0000000000b1",
        "member":{"id":"0193a3b0-0000-7000-8000-000000000001","role":"moderator"},"mode":"new",
        "question":"Tóm tắt ticket này",
-       "gateway":{"key":"'"$CLI_GATEWAY_KEY"'","model":"upstream/claude-sonnet-5-5","price":{"input":2e-6,"output":1e-5}}}'
+       "gateway":{"key":"'"$CLI_GATEWAY_KEY"'","model":"upstream/claude-sonnet-5-5","prices":{"upstream/claude-sonnet-5-5":{"input":2e-6,"output":1e-5}}}}'
 ```
 
 ## Components

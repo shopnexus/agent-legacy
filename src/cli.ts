@@ -16,7 +16,7 @@ async function main() {
     body: JSON.stringify({ turn_id: randomUUID(), conversation_id: randomUUID(), member: { id: config.cli.member_id, role: config.cli.member_role },
       mode: 'new', question,
       // The CLI counts no cost: its price is zero.
-      gateway: { key: config.cli.gateway_key, model: config.cli.gateway_model, fallbacks: [], price: { input: 0, output: 0 } } }),
+      gateway: { key: config.cli.gateway_key, model: config.cli.gateway_model, fallbacks: [], prices: { [config.cli.gateway_model]: { input: 0, output: 0 } } } }),
   });
   if (!res.ok || !res.body) throw new Error(`the agent answered ${res.status}: ${await res.text()}`);
   const decoder = new TextDecoder();

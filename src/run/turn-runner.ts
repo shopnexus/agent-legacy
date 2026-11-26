@@ -7,7 +7,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { LlmService } from '../llm/llm.service';
 import { ConsoleRetryStrategy, isBudgetError } from '../llm/budget';
-import { costOf, gatewayFetch, type GatewayResponse, type PromptUsage } from '../llm/gateway-fetch';
+import { costOf, gatewayFetch, priceOf, type GatewayResponse, type PromptUsage } from '../llm/gateway-fetch';
 import { McpService, type McpSession } from '../mcp/mcp.service';
 import { AuditLogService } from '../guardrails/audit-log.service';
 import { LoopDetector, LoopDetectedError } from '../guardrails/loop-detector';
@@ -164,6 +164,7 @@ export class TurnRunner {
     let answer: AnswerBlock[] | undefined;
     let segmentCalls = 0;
     let lastHeaders: GatewayResponse | undefined;
+    const unpriced = new Set<string>();
     let usage: { inputTokens: number; outputTokens: number } | undefined;
     let promptUsage: PromptUsage | undefined;
     let callStartedAt = 0, firstTokenAt: number | undefined, reasoningStartedAt: number | undefined;
@@ -315,7 +316,14 @@ export class TurnRunner {
         state.usage.input_tokens += input; state.usage.output_tokens += output;
         state.usage.cache_read_tokens = (state.usage.cache_read_tokens ?? 0) + cacheRead;
         state.usage.cache_write_tokens = (state.usage.cache_write_tokens ?? 0) + cacheWrite;
-        const cost = costOf({ input_tokens: input, output_tokens: output, cache_read_tokens: cacheRead, cache_write_tokens: cacheWrite }, gateway.price);
+        // The served route's price; a route the server gave no price for costs as the run's model, warned once.
+        const route = provider && served ? `${provider}/${served}` : undefined;
+        const { price, matched } = priceOf(gateway.prices, gateway.model, route);
+        if (!matched && route && !unpriced.has(route)) {
+          unpriced.add(route);
+          this.log.warn(JSON.stringify({ event: 'route_unpriced', ...traceContext(), route, priced_as: gateway.model }));
+        }
+        const cost = costOf({ input_tokens: input, output_tokens: output, cache_read_tokens: cacheRead, cache_write_tokens: cacheWrite }, price);
         state.usage.cost_usd = Math.round((state.usage.cost_usd + cost) * 1e12) / 1e12;
         state.usage.first_token_ms ??= firstTokenMs;
         if (provider) state.usage.provider = provider;
