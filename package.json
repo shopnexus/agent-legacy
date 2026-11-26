@@ -1,13 +1,13 @@
 {
   "name": "shopnexus-agent",
   "version": "0.1.0",
-  "description": "The ShopNexus console agent runtime: one POST /runs per run segment, a Strands loop on LiteLLM and the server MCP, streamed back as NDJSON.",
+  "description": "The ShopNexus console agent runtime: one POST /runs per run segment, a Strands loop on the Bifrost gateway and the server MCP, streamed back as NDJSON.",
   "scripts": {
     "build": "nest build",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "chat": "ts-node src/cli.ts",
-    "test": "ts-node test/error-details-test.ts && ts-node test/observability-test.ts && ts-node test/guardrails-test.ts && ts-node test/http-test.ts && ts-node test/citations-test.ts && ts-node test/run-test.ts && ts-node test/history-test.ts && ts-node test/litellm-test.ts && ts-node test/mcp-session-test.ts && ts-node test/budget-test.ts && ts-node test/system-prompt-test.ts && ts-node test/tool-call-tracker-test.ts && ts-node test/agent-timeout-test.ts",
+    "test": "ts-node test/error-details-test.ts && ts-node test/observability-test.ts && ts-node test/guardrails-test.ts && ts-node test/http-test.ts && ts-node test/citations-test.ts && ts-node test/run-test.ts && ts-node test/history-test.ts && ts-node test/gateway-test.ts && ts-node test/mcp-session-test.ts && ts-node test/budget-test.ts && ts-node test/system-prompt-test.ts && ts-node test/tool-call-tracker-test.ts && ts-node test/agent-timeout-test.ts",
     "typecheck": "tsc --noEmit -p .",
     "test:live-cache": "ts-node test/live-cache-check.ts"
   },

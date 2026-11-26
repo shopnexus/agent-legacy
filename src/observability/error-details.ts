@@ -19,10 +19,37 @@ function field(value: unknown, key: string): unknown {
   }
 }
 
+/** Secret values seen in this process (gateway keys); no logged value may contain one. */
+const known = new Set<string>();
+
+/** A value that never reaches a log: its JSON, string and inspect forms are redacted. */
+export class Secret {
+  readonly #value: string;
+  constructor(value: string) {
+    this.#value = value;
+    if (value.length >= 8 && !known.has(value)) {
+      known.add(value);
+      if (known.size > 64) known.delete(known.values().next().value as string);
+    }
+  }
+  reveal(): string { return this.#value; }
+  toJSON() { return '[redacted]'; }
+  toString() { return '[redacted]'; }
+  [Symbol.for('nodejs.util.inspect.custom')]() { return 'Secret([redacted])'; }
+}
+
+/** Replaces every known secret and anything shaped like a key or bearer token. */
+export function redact(text: string): string {
+  let out = text;
+  for (const secret of known) out = out.split(secret).join('[redacted]');
+  return out.replace(/\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]+/gi, '[redacted]');
+}
+
 function identifier(value: unknown, max = 64): string | undefined {
   if (typeof value !== 'string' || value.length > max ||
     !/^[A-Za-z0-9][A-Za-z0-9_.:-]*$/.test(value) ||
     /sk-|bearer/i.test(value) || value.includes('..')) return undefined;
+  for (const secret of known) if (value.includes(secret)) return undefined;
   return value;
 }
 
@@ -56,7 +83,10 @@ function httpStatus(value: unknown): number | undefined {
     value >= 100 && value <= 599 ? value : undefined;
 }
 
-function headerId(headers: unknown, name: 'x-request-id' | 'x-litellm-call-id'): string | undefined {
+type HeaderName = 'x-request-id' | 'x-bifrost-request-id' | 'x-bifrost-error-type';
+const TITLE: Record<HeaderName, string> = { 'x-request-id': 'X-Request-ID', 'x-bifrost-request-id': 'X-Bifrost-Request-Id', 'x-bifrost-error-type': 'X-Bifrost-Error-Type' };
+
+function headerId(headers: unknown, name: HeaderName): string | undefined {
   // Use the native implementation, not a potentially arbitrary headers.get.
   try {
     const id = identifier(Headers.prototype.get.call(headers, name), 128);
@@ -64,9 +94,8 @@ function headerId(headers: unknown, name: 'x-request-id' | 'x-litellm-call-id'):
   } catch {
     // SDKs may also expose plain header records.
   }
-  const title = name === 'x-request-id' ? 'X-Request-ID' : 'X-LiteLLM-Call-ID';
   return identifier(field(headers, name), 128) ??
-    identifier(field(headers, title), 128) ??
+    identifier(field(headers, TITLE[name]), 128) ??
     identifier(field(headers, name.toUpperCase()), 128);
 }
 
@@ -88,9 +117,11 @@ export function errorDetails(error: unknown): ErrorDetails {
       identifier(field(value, 'requestID'), 128) ??
       headerId(field(value, 'headers'), 'x-request-id') ??
       headerId(field(response, 'headers'), 'x-request-id') ??
-      headerId(field(value, 'headers'), 'x-litellm-call-id') ??
-      headerId(field(response, 'headers'), 'x-litellm-call-id');
-    const type = identifier(field(value, 'type')) ?? identifier(field(apiError, 'type'));
+      headerId(field(value, 'headers'), 'x-bifrost-request-id') ??
+      headerId(field(response, 'headers'), 'x-bifrost-request-id');
+    const type = identifier(field(value, 'type')) ?? identifier(field(apiError, 'type')) ??
+      headerId(field(value, 'headers'), 'x-bifrost-error-type') ??
+      headerId(field(response, 'headers'), 'x-bifrost-error-type');
     const param = identifier(field(value, 'param')) ?? identifier(field(apiError, 'param'));
     if (name) details.errorName = name;
     if (code) details.code = code;

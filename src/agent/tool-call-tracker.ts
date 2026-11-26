@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Agent, AfterToolCallEvent, BeforeToolCallEvent, BeforeToolsEvent, ToolResultEvent } from '@strands-agents/sdk';
 import { traceContext } from '../observability/trace-context';
 import type { ToolCallLine } from '../run/run-stream';
+import { redact } from '../observability/error-details';
 
 export interface ToolCallTracker {
   /** The tool call row id of a call of this segment. */
@@ -32,7 +33,7 @@ export function boundedToolUseId(id: string): string {
 function snapshot(value: unknown, max: number): unknown {
   const scrub = (item: unknown, depth = 0): unknown => {
     if (depth > 8) return '[depth limit]';
-    if (typeof item === 'string') return item.slice(0, max).replace(/\bBearer\s+\S+|\bsk-[A-Za-z0-9_-]+/gi, '[redacted]');
+    if (typeof item === 'string') return redact(item.slice(0, max));
     if (Array.isArray(item)) return item.slice(0, 100).map(x => scrub(x, depth + 1));
     if (item && typeof item === 'object') {
       return Object.fromEntries(Object.entries(item).slice(0, 100)

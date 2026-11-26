@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import { AgentError } from '../http/agent-error';
+import type { GatewayPrice } from '../llm/gateway-fetch';
+import { Secret } from '../observability/error-details';
 import { parseAgentConfig, type AgentConfig } from './agent-config';
 import type { RunState } from './run-state';
 
@@ -30,6 +32,20 @@ const historyTurn = z.object({
 });
 export type HistoryTurn = z.infer<typeof historyTurn>;
 
+/** `provider/model`, as Bifrost routes it. */
+const route = z.string().min(3).max(256).regex(/^[A-Za-z0-9_.-]+\/\S+$/);
+const usdPerToken = z.number().finite().min(0);
+
+const gateway = z.object({
+  key: z.string().min(1).max(512),
+  model: route,
+  fallbacks: z.array(route).max(10).default([]),
+  price: z.object({ input: usdPerToken, output: usdPerToken, cache_read: usdPerToken.nullish(), cache_write: usdPerToken.nullish() }),
+});
+
+/** The run's Bifrost route: its virtual key (never logged), model, fallbacks and price. */
+export interface Gateway { key: Secret; model: string; fallbacks: string[]; price: GatewayPrice }
+
 const steer = z.object({ steer_id: z.string().min(1).max(64), text: z.string() });
 
 const body = z.object({
@@ -41,6 +57,7 @@ const body = z.object({
   subject: z.object({ kind: z.enum(['ticket', 'report_case', 'account']), id: uuid }).nullish(),
   mentions: z.array(z.object({ kind: z.enum(['ticket', 'account', 'order', 'listing', 'report_case', 'document']), id: uuid })).max(20).nullish(),
   agent_config: z.unknown().optional(),
+  gateway,
   skill: z.object({ id: z.string().min(1), name: z.string(), prompt: z.string() }).nullish(),
   history: z.array(historyTurn).max(50).default([]),
   state: z.record(z.string(), z.unknown()).nullish(),
@@ -71,6 +88,8 @@ export interface RunRequest {
   mentions: Mention[];
   /** Present only when the request carried one. */
   agent_config?: AgentConfig;
+  /** Sent with every segment; never stored in the run state. */
+  gateway: Gateway;
   skill?: { id: string; name: string; prompt: string };
   history: HistoryTurn[];
   state?: RunState;
@@ -91,9 +110,12 @@ export function parseRunRequest(value: unknown): RunRequest {
     if (!resumeState.safeParse(b.state).success) throw AgentError.badRequest();
     state = b.state as unknown as RunState;
   } else if (!b.question.trim()) throw AgentError.badRequest();
+  const g = b.gateway;
+  const price = { input: g.price.input, output: g.price.output, cache_read: g.price.cache_read ?? null, cache_write: g.price.cache_write ?? null };
   return {
     turn_id: b.turn_id, conversation_id: b.conversation_id, member: b.member, mode: b.mode, question: b.question,
-    subject: b.subject ?? undefined, mentions: b.mentions ?? [], agent_config: agentConfig, skill: b.skill ?? undefined, history: b.history,
+    subject: b.subject ?? undefined, mentions: b.mentions ?? [], agent_config: agentConfig,
+    gateway: { key: new Secret(g.key), model: g.model, fallbacks: g.fallbacks, price }, skill: b.skill ?? undefined, history: b.history,
     state, steers: b.steers, answers: b.answers ?? undefined, documents: b.documents, control_after: b.control_after,
   };
 }

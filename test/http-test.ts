@@ -11,7 +11,7 @@ import { config } from '../src/config';
 import { BODY_LIMIT } from '../src/main';
 import { RunsController } from '../src/run/runs.controller';
 import { TurnRunner } from '../src/run/turn-runner';
-import { fakeServer, harness, CONVERSATION, MEMBER } from './helpers/run-harness';
+import { fakeServer, harness, CONVERSATION, GATEWAY, MEMBER } from './helpers/run-harness';
 
 const TOKEN = 'service-token-for-tests';
 const TURN = '44444444-4444-4444-8444-444444444444';
@@ -33,7 +33,7 @@ async function main() {
   await app.listen(0, '127.0.0.1');
   const base = await app.getUrl();
   const auth = { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' };
-  const body = { turn_id: TURN, conversation_id: CONVERSATION, member: MEMBER, mode: 'new', question: 'Chào' };
+  const body = { turn_id: TURN, conversation_id: CONVERSATION, member: MEMBER, mode: 'new', question: 'Chào', gateway: GATEWAY };
   const post = async (payload: unknown, headers: Record<string, string> = auth) => {
     const res = await fetch(`${base}/runs`, { method: 'POST', headers, body: typeof payload === 'string' ? payload : JSON.stringify(payload) });
     return { status: res.status, type: res.headers.get('content-type') ?? '', text: await res.text() };
@@ -65,6 +65,13 @@ async function main() {
     await refused({ ...body, history: [{ status: 'RUNNING', question: 'x', entries: [] }] }, 400, 'bad_request');
     await refused({ ...body, mentions: [{ kind: 'message', id: MEMBER.id }] }, 400, 'bad_request');
     await refused({ ...body, mentions: [{ kind: 'order', id: 'nope' }] }, 400, 'bad_request');
+    // A run without its gateway, or with a malformed one, is refused.
+    const { gateway: _omit, ...withoutGateway } = body;
+    await refused(withoutGateway, 400, 'bad_request');
+    await refused({ ...body, gateway: { ...GATEWAY, key: '' } }, 400, 'bad_request');
+    await refused({ ...body, gateway: { ...GATEWAY, model: 'claude-sonnet-5-5' } }, 400, 'bad_request');
+    await refused({ ...body, gateway: { ...GATEWAY, price: { input: -1, output: 0 } } }, 400, 'bad_request');
+    await refused({ ...body, gateway: { ...GATEWAY, price: undefined } }, 400, 'bad_request');
 
     FeatureFlags.setAgentEnabled(false);
     await refused(body, 503, 'agent_unavailable');
@@ -93,6 +100,7 @@ async function main() {
     assert.deepEqual(Object.keys(end).sort(), ['answer', 'blocks', 'error_code', 'event', 'kind', 'latency_ms', 'sources', 'state', 'status', 'usage', 'wrote']);
     assert.deepEqual([end.status, end.answer, end.event.type], ['SUCCEEDED', 'Xin chào.', 'turn.finished']);
     assert.deepEqual(Object.keys(end.usage).sort(), ['cache_read_tokens', 'cache_write_tokens', 'cost_usd', 'first_token_ms', 'input_tokens', 'output_tokens', 'provider']);
+    assert.ok(!text.includes(GATEWAY.key), 'the gateway key is in no line');
 
     // Closing the request aborts the segment.
     const closing = new AbortController();

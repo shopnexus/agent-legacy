@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { APIConnectionError, APIConnectionTimeoutError } from 'openai';
-import { errorDetails } from '../src/observability/error-details';
+import { inspect } from 'node:util';
+import { errorDetails, redact, Secret } from '../src/observability/error-details';
 
 // Removing extraction, validation, or traversal bounds must break these tests.
 let passed = 0;
@@ -41,11 +42,13 @@ test('supports response status and only approved response headers', () => {
   assert.deepEqual(errorDetails({ response: {
     status: 503, headers: new Headers({
       'x-request-id': 'req_header', 'authorization': 'Bearer secret',
-      'x-litellm-call-id': 'call_fallback', 'x-private': 'private payload',
+      'x-bifrost-request-id': 'bifrost_fallback', 'x-private': 'private payload',
     }), body: 'secret response',
   } }), { status: 503, requestId: 'req_header' });
-  assert.deepEqual(errorDetails({ headers: { 'x-litellm-call-id': 'call_123' } }),
-    { requestId: 'call_123' });
+  assert.deepEqual(errorDetails({ headers: { 'X-Bifrost-Request-Id': 'a5c1cab3-6880-43ff-890c-a0caa1260ccc' } }),
+    { requestId: 'a5c1cab3-6880-43ff-890c-a0caa1260ccc' });
+  assert.deepEqual(errorDetails({ status: 402, headers: new Headers({ 'x-bifrost-request-id': 'req_bf', 'x-bifrost-error-type': 'policy_budget_exceeded' }) }),
+    { status: 402, requestId: 'req_bf', type: 'policy_budget_exceeded' }, "Bifrost's error type when the body gives none");
   assert.deepEqual(errorDetails({ response: { headers: { 'X-Request-ID': 'req_case' } } }),
     { requestId: 'req_case' });
 });
@@ -63,7 +66,7 @@ test('rejects malicious identifiers without coercion or truncation', () => {
     'x'.repeat(129), 123, { toString: () => 'req_secret' }]) {
     assert.deepEqual(errorDetails({ name: value, code: value, request_id: value,
       _request_id: value, type: value, param: value,
-      headers: { 'x-request-id': value, 'x-litellm-call-id': value } }), {});
+      headers: { 'x-request-id': value, 'x-bifrost-request-id': value, 'x-bifrost-error-type': value } }), {});
   }
   assert.deepEqual(errorDetails({ request_id: 'sk-secret', _request_id: 'req_safe' }),
     { requestId: 'req_safe' });
@@ -160,6 +163,18 @@ test('reads prototype constructors through descriptors without invoking getters'
   });
   assert.deepEqual(errorDetails(Object.create(otherPrototype)), { errorName: 'Error' });
   assert.equal(getterCalls, 0);
+});
+
+test('never logs a gateway key', () => {
+  const key = new Secret('bf0123456789abcdef');
+  assert.equal(JSON.stringify({ gateway: { key } }), '{"gateway":{"key":"[redacted]"}}');
+  assert.ok(!inspect({ key }, { showHidden: true, depth: 5 }).includes('bf0123456789abcdef'));
+  assert.equal(String(key), '[redacted]');
+  assert.equal(key.reveal(), 'bf0123456789abcdef');
+  // A key without the sk- prefix is still refused once seen.
+  assert.deepEqual(errorDetails({ request_id: 'bf0123456789abcdef', code: 'x_bf0123456789abcdef' }), {});
+  assert.equal(redact('call with bf0123456789abcdef and Bearer sk-bf-abc failed'), 'call with [redacted] and [redacted] failed');
+  assert.deepEqual(errorDetails({ headers: { 'x-bifrost-request-id': 'sk-bf-0001' } }), {});
 });
 
 console.log(`Error details tests passed (${passed} tests)`);

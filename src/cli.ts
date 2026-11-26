@@ -9,11 +9,14 @@ async function main() {
   const question = process.argv.slice(2).join(' ').trim();
   if (!question) throw new Error('Usage: npm run chat -- "your question"');
   if (!config.cli.member_id) throw new Error('Set CLI_MEMBER_ID to a console member id');
+  if (!config.cli.gateway_key) throw new Error('Set CLI_GATEWAY_KEY to a Bifrost virtual key');
   const res = await fetch(`http://127.0.0.1:${config.port}/runs`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${config.console.service_token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ turn_id: randomUUID(), conversation_id: randomUUID(), member: { id: config.cli.member_id, role: config.cli.member_role },
-      mode: 'new', question, agent_config: config.model.id ? { alias: config.model.id } : undefined }),
+      mode: 'new', question,
+      // The CLI counts no cost: its price is zero.
+      gateway: { key: config.cli.gateway_key, model: config.cli.gateway_model, fallbacks: [], price: { input: 0, output: 0 } } }),
   });
   if (!res.ok || !res.body) throw new Error(`the agent answered ${res.status}: ${await res.text()}`);
   const decoder = new TextDecoder();

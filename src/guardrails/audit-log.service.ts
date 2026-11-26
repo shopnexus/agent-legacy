@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { scanAndMaskPii } from './pii-utils';
 import { traceContext } from '../observability/trace-context';
+import { redact } from '../observability/error-details';
 
 export interface AuditEvent {
   trace_id: string;
@@ -30,7 +31,7 @@ export class AuditLogService {
   }
 
   private deepMask(obj: unknown): unknown {
-    if (typeof obj === 'string') return scanAndMaskPii(obj).masked;
+    if (typeof obj === 'string') return scanAndMaskPii(redact(obj)).masked;
     if (Array.isArray(obj)) return obj.map(v => this.deepMask(v));
     if (obj !== null && typeof obj === 'object') {
       return Object.fromEntries(

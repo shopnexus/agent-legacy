@@ -9,8 +9,6 @@ import { AgentError } from '../http/agent-error';
 const schema = z.object({
   id: z.string().min(1).max(64).optional(),
   name: z.string().min(1).max(120).optional(),
-  /** The LiteLLM alias, used only on the wire. */
-  alias: z.string().min(1).max(128).optional(),
   instructions: z.string().max(20000).optional(),
   instructions_version: z.number().int().min(0).optional(),
   /** Allowed MCP tool names; absent means every read-only tool. */

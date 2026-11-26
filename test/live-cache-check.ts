@@ -1,23 +1,25 @@
 /**
  * Opt-in, live, costs money: one agent-shaped run (system prompt, six tools, a
- * tool round) through the real model client and liteLlmFetch against a
- * LiteLLM, printing each call's prompt, cache read and cache write. Run it
+ * tool round) through the real model client and gatewayFetch against a
+ * Bifrost, printing each call's prompt, cache read and cache write. Run it
  * twice with the same LIVE_NONCE: the second run should read the whole prompt
- * from the cache. Skips without LIVE_LITELLM_URL and LIVE_LITELLM_KEY.
+ * from the cache. Skips without LIVE_GATEWAY_URL and LIVE_GATEWAY_KEY;
+ * LIVE_GATEWAY_MODEL defaults to upstream/claude-sonnet-5-5.
  */
 import { Agent, tool } from '@strands-agents/sdk';
 import { z } from 'zod';
 import { config } from '../src/config';
 import { LlmService } from '../src/llm/llm.service';
-import { liteLlmFetch } from '../src/llm/litellm-fetch';
+import { gatewayFetch } from '../src/llm/gateway-fetch';
+import { Secret } from '../src/observability/error-details';
 import { buildRunPrompt, buildSystemPrompt } from '../src/agent/system-prompt';
 async function main() {
-  if (!process.env.LIVE_LITELLM_URL || !process.env.LIVE_LITELLM_KEY) { console.log('SKIP live cache check: LIVE_LITELLM_URL or LIVE_LITELLM_KEY is not set'); return; }
-  (config.litellm as any).base_url = process.env.LIVE_LITELLM_URL ?? '';
-  (config.litellm as any).api_key = process.env.LIVE_LITELLM_KEY ?? '';
+  if (!process.env.LIVE_GATEWAY_URL || !process.env.LIVE_GATEWAY_KEY) { console.log('SKIP live cache check: LIVE_GATEWAY_URL or LIVE_GATEWAY_KEY is not set'); return; }
+  (config.gateway as any).base_url = process.env.LIVE_GATEWAY_URL;
+  const gateway = { key: new Secret(process.env.LIVE_GATEWAY_KEY), model: process.env.LIVE_GATEWAY_MODEL || 'upstream/claude-sonnet-5-5', fallbacks: [] };
   const usages: any[] = [];
-  const model = new LlmService().createModel({ alias: 'console-agent', user: '11111111-1111-4111-8111-111111111111', maxTokens: 1024,
-    fetch: liteLlmFetch({ onResponse: () => {}, onWait: () => {}, onUsage: u => usages.push(u) }) });
+  const model = new LlmService().createModel({ gateway, maxTokens: 1024,
+    fetch: gatewayFetch({ onResponse: () => {}, onWait: () => {}, onUsage: u => usages.push(u) }) });
   const ticket = 'Ticket body: ' + Array.from({ length: 300 }, (_, i) => `line ${i} about order ${i * 31}.`).join(' ');
   const tools = Array.from({ length: 6 }, (_, i) => tool({ name: `lookup_${i}`, description: 'Reads a record with all its fields and links. '.repeat(20),
     inputSchema: z.object({ id: z.string() }), callback: () => ({ record: { id: `r-${i}`, body: ticket } }) }));

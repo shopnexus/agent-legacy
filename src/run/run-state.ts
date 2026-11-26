@@ -38,6 +38,8 @@ export interface RunState {
   /** Updates received that the model has not seen yet. */
   pending_steers?: Array<{ steer_id: string; text: string }>;
   last_provider?: string;
+  /** The model that served the last call, without its provider. */
+  last_model?: string;
   context_used?: number;
 }
 

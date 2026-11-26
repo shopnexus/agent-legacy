@@ -7,7 +7,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { LlmService } from '../llm/llm.service';
 import { ConsoleRetryStrategy, isBudgetError } from '../llm/budget';
-import { liteLlmFetch, type LiteLlmResponse, type PromptUsage } from '../llm/litellm-fetch';
+import { costOf, gatewayFetch, type GatewayResponse, type PromptUsage } from '../llm/gateway-fetch';
 import { McpService, type McpSession } from '../mcp/mcp.service';
 import { AuditLogService } from '../guardrails/audit-log.service';
 import { LoopDetector, LoopDetectedError } from '../guardrails/loop-detector';
@@ -27,7 +27,7 @@ import { eventStatus, isContinuable, outcomeOf, type FailureCode } from './event
 import { FAILURE_ANSWERS } from './failure';
 import { OUTPUT_TOOLS, outputTools, type OutputHost } from './output-tools';
 import { messagesForResume, messagesForSave, newRunState, type RunState, type RunStep } from './run-state';
-import type { RunRequest } from './run-request';
+import type { Gateway, RunRequest } from './run-request';
 import { RunStream, type EndLine, type LineSink } from './run-stream';
 import { isTransientToolError, retryDelayMs, TimedTool, ToolClock, ToolTimeoutError } from './tool-retry';
 import type { AnswerBlock } from './answer-blocks';
@@ -53,8 +53,8 @@ export type RunMode =
   | { kind: 'new' }
   | { kind: 'resume'; steers?: SteerInput[]; answers?: string };
 
-/** What a segment starts from besides its state: the conversation's documents and the control cursor. */
-interface SegmentInput { mode: RunMode; documents: Map<string, number>; controlAfter: number; signal?: AbortSignal }
+/** What a segment starts from besides its state: the gateway, the conversation's documents and the control cursor. */
+interface SegmentInput { mode: RunMode; gateway: Gateway; documents: Map<string, number>; controlAfter: number; signal?: AbortSignal }
 
 /** What prepare hands the run: the agent and its MCP session's labels. */
 interface Prepared { agent: Agent; tracker: ToolCallTracker; labels: ReadonlyMap<string, string> }
@@ -99,7 +99,7 @@ export class TurnRunner {
     const mode: RunMode = request.mode === 'new' ? { kind: 'new' } : { kind: 'resume', steers: request.steers, answers: request.answers };
     const documents = new Map(request.documents.map(d => [d.document_id, d.latest_version]));
     const run = withTraceContext({ trace_id: randomUUID(), conversation_id: request.conversation_id, turn_id: request.turn_id },
-      () => this.segment(request.turn_id, state, new RunStream(sink), { mode, documents, controlAfter: request.control_after, signal }))
+      () => this.segment(request.turn_id, state, new RunStream(sink), { mode, gateway: request.gateway, documents, controlAfter: request.control_after, signal }))
       .catch(error => this.log.error(JSON.stringify({ event: 'turn_run_crashed', turn_id: request.turn_id, ...errorDetails(error) })));
     this.active.add(run);
     void run.finally(() => this.active.delete(run));
@@ -145,7 +145,7 @@ export class TurnRunner {
   }
 
   private async segment(turnId: string, state: RunState, stream: RunStream, input: SegmentInput): Promise<void> {
-    const { mode, documents } = input;
+    const { mode, documents, gateway } = input;
     const started = Date.now();
     const limits = limitsOf(state.agent_config);
     const controller = new AbortController();
@@ -163,7 +163,7 @@ export class TurnRunner {
     let pending: 'answer' | 'ask' | undefined;
     let answer: AnswerBlock[] | undefined;
     let segmentCalls = 0;
-    let lastHeaders: LiteLlmResponse | undefined;
+    let lastHeaders: GatewayResponse | undefined;
     let usage: { inputTokens: number; outputTokens: number } | undefined;
     let promptUsage: PromptUsage | undefined;
     let callStartedAt = 0, firstTokenAt: number | undefined, reasoningStartedAt: number | undefined;
@@ -180,7 +180,7 @@ export class TurnRunner {
 
     if (mode.kind === 'new') {
       stream.emit('turn.started', { agent: { id: state.agent_config.id ?? null, name: state.agent_config.name ?? null },
-        model: state.agent_config.alias ?? null, deadline_s: Math.round(limits.deadline_ms / 1000) });
+        model: gateway.model, deadline_s: Math.round(limits.deadline_ms / 1000) });
     }
     const timer = setTimeout(() => { deadlineHit = true; controller.abort(new Error('Turn deadline')); }, limits.deadline_ms);
 
@@ -249,8 +249,8 @@ export class TurnRunner {
     try {
       session = await this.mcp.openSession(state.member.id);
       controller.signal.throwIfAborted();
-      const model = this.llm.createModel({ alias: state.agent_config.alias, user: state.member.id, maxTokens: limits.max_tokens,
-        fetch: liteLlmFetch({ signal: controller.signal, onResponse: info => { lastHeaders = info; }, onUsage: u => { promptUsage = u; },
+      const model = this.llm.createModel({ gateway, maxTokens: limits.max_tokens,
+        fetch: gatewayFetch({ signal: controller.signal, onResponse: info => { lastHeaders = info; }, onUsage: u => { promptUsage = u; },
           onWait: until => stream.emit('rate.waiting', { until: until.toISOString() }) }) });
       const messages = mode.kind === 'new' ? state.messages : messagesForResume(state.messages);
       if (mode.kind === 'resume' && mode.answers) messages.push({ role: 'user', content: [{ text: mode.answers }] } as MessageData);
@@ -272,7 +272,7 @@ export class TurnRunner {
         }
         if ((state.context_used ?? 0) > COMPACT_AT * limits.context_window) await this.compact(agent, model, state, stream);
         segmentCalls++; state.model_calls++;
-        callStartedAt = Date.now(); firstTokenAt = undefined; usage = undefined; promptUsage = undefined;
+        callStartedAt = Date.now(); firstTokenAt = undefined; usage = undefined; promptUsage = undefined; lastHeaders = undefined;
       }, { order: -100 });
 
       agent.addHook(ModelStreamUpdateEvent, event => {
@@ -294,16 +294,19 @@ export class TurnRunner {
         if (block.type === 'textBlock' && block.text?.trim()) state.wrote = true;
       });
 
-      // Runs before the retry strategy (default order): usage, the context meter and provider switches.
+      // Runs before the retry strategy (default order): usage, the context meter and model switches.
       agent.addHook(AfterModelCallEvent, event => {
         if (!event.stopData) return;
         const info = lastHeaders;
-        const provider = info?.provider;
-        if (provider && ((state.last_provider && state.last_provider !== provider) || (info.attempted_fallbacks > 0))) {
-          stream.emit('model.switched', { from_provider: state.last_provider ?? null, to_provider: provider,
-            reason: info.attempted_fallbacks > 0 ? `fallback after ${info.attempted_fallbacks} failed attempt(s)` : 'rotation' });
+        const provider = info?.provider, served = info?.model;
+        // A fallback is a served model other than the one asked for; a later change (back to the primary) is noted too.
+        if (provider && (provider !== state.last_provider || served !== state.last_model) && (info.fallback || state.last_provider)) {
+          const from = info.fallback ? { provider: info.requested_provider ?? state.last_provider, model: info.requested_model ?? state.last_model }
+            : { provider: state.last_provider, model: state.last_model };
+          stream.emit('model.switched', { from_provider: from.provider ?? null, to_provider: provider, from_model: from.model ?? null, to_model: served ?? null,
+            reason: info.fallback ? 'fallback' : 'changed' });
         }
-        if (provider) state.last_provider = provider;
+        if (provider) { state.last_provider = provider; state.last_model = served; }
         // prompt_tokens counts cache reads and writes; input_tokens is what was neither.
         const prompt = promptUsage?.prompt_tokens ?? usage?.inputTokens ?? 0, output = usage?.outputTokens ?? promptUsage?.completion_tokens ?? 0;
         const cacheRead = promptUsage?.cache_read_tokens ?? 0, cacheWrite = promptUsage?.cache_write_tokens ?? 0;
@@ -312,10 +315,11 @@ export class TurnRunner {
         state.usage.input_tokens += input; state.usage.output_tokens += output;
         state.usage.cache_read_tokens = (state.usage.cache_read_tokens ?? 0) + cacheRead;
         state.usage.cache_write_tokens = (state.usage.cache_write_tokens ?? 0) + cacheWrite;
-        state.usage.cost_usd += info?.cost_usd ?? 0;
+        const cost = costOf({ input_tokens: input, output_tokens: output, cache_read_tokens: cacheRead, cache_write_tokens: cacheWrite }, gateway.price);
+        state.usage.cost_usd = Math.round((state.usage.cost_usd + cost) * 1e12) / 1e12;
         state.usage.first_token_ms ??= firstTokenMs;
         if (provider) state.usage.provider = provider;
-        stream.emit('usage', { input_tokens: input, output_tokens: output, cache_read_tokens: cacheRead, cache_write_tokens: cacheWrite, cost_usd: info?.cost_usd ?? null, provider: provider ?? null,
+        stream.emit('usage', { input_tokens: input, output_tokens: output, cache_read_tokens: cacheRead, cache_write_tokens: cacheWrite, cost_usd: cost, provider: provider ?? null,
           first_token_ms: firstTokenMs ?? null });
         state.context_used = prompt + output;
         stream.emit('context.meter', { used_tokens: state.context_used, window_tokens: limits.context_window });

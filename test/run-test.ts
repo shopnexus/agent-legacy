@@ -4,7 +4,7 @@ import { Logger } from '@nestjs/common';
 import { config } from '../src/config';
 import { RunStream, type RunLine } from '../src/run/run-stream';
 import type { FakeServer } from './helpers/fake-server';
-import { baseTools, fakeServer, harness, MEMBER, TICKET, ACCOUNT, ORDER } from './helpers/run-harness';
+import { baseTools, fakeServer, harness, GATEWAY, MEMBER, TICKET, ACCOUNT, ORDER } from './helpers/run-harness';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 let server: FakeServer;
@@ -23,14 +23,14 @@ async function stepsCitationsAnswer() {
       { type: 'follow_ups', items: ['Who else bought from this account?'] },
     ] } }] },
   ]);
-  const run = h.start({ agent_config: { id: 'a1', name: 'Console assistant', alias: 'console-agent' } });
+  const run = h.start({ agent_config: { id: 'a1', name: 'Console assistant', alias: 'dropped' } });
   await run.done;
   const types = run.types();
   assert.equal(types[0], 'turn.started');
   for (const t of ['thinking', 'step.started', 'tool.started', 'tool.finished', 'step.finished', 'usage', 'context.meter', 'block']) assert.ok(types.includes(t), t);
   for (const t of ['turn.finished', 'turn.paused', 'clarify', 'turn.resumed']) assert.ok(!types.includes(t), `${t} is not an event line`);
   assert.ok(types.indexOf('step.started') < types.indexOf('tool.started') && types.indexOf('tool.finished') < types.indexOf('step.finished'));
-  assert.deepEqual(run.bodies('turn.started')[0], { agent: { id: 'a1', name: 'Console assistant' }, model: 'console-agent', deadline_s: 60 });
+  assert.deepEqual(run.bodies('turn.started')[0], { agent: { id: 'a1', name: 'Console assistant' }, model: GATEWAY.model, deadline_s: 60 });
   const rows = run.lines.filter(l => l.kind === 'tool_call' && l.tool === 'ticket_get') as any[];
   const started = run.bodies('tool.started').find(b => b.call_id === rows[0].id);
   assert.equal(started.step_id, 'step-1', 'a tool call belongs to the open step');
@@ -71,8 +71,10 @@ async function stepsCitationsAnswer() {
   assert.ok(!('control_cursor' in end.state));
   const seen = JSON.stringify(h.model.messages.at(-1));
   assert.ok(seen.includes('[1] ticket') && seen.includes('Not received, 2026-11-17'), 'the tool result header names the source numbers and labels');
-  assert.equal(h.models[0].user, MEMBER.id, 'LiteLLM gets user=<member id>');
-  assert.equal(h.models[0].alias, 'console-agent');
+  const gateway = h.models[0].gateway;
+  assert.deepEqual([gateway.model, gateway.fallbacks, gateway.key.reveal()], [GATEWAY.model, GATEWAY.fallbacks, GATEWAY.key], 'the model runs on the request\'s gateway');
+  assert.ok(!('alias' in end.state.agent_config), 'agent_config.alias is dropped');
+  assert.ok(!JSON.stringify(run.lines).includes(GATEWAY.key), 'the key is in no line, the checkpoints included');
   const prompt = String(h.model.systemPrompts[0]);
   assert.ok(prompt.includes('begin_step') && prompt.includes(TICKET));
   // MCP: the token and the member on every request.
@@ -365,40 +367,51 @@ async function compaction() {
 
 async function providerHeaders() {
   server.tools = baseTools();
-  // The fake model calls its fetch, as the OpenAI client would, so LiteLLM's headers reach the run.
-  const hosts = ['https://api.provider-a.test/v1', 'https://api.provider-b.test/v1'];
+  // The fake model calls its fetch, as the OpenAI client would, so Bifrost's headers reach the run.
+  const routes: Array<Record<string, string>> = [
+    { 'x-bifrost-routing-info-provider': 'upstream', 'x-bifrost-resolved-model': 'claude-sonnet-5-5' },
+    // The second call falls back: served by another provider and model than requested.
+    { 'x-bifrost-routing-info-provider': 'openrouter', 'x-bifrost-resolved-model': 'anthropic/claude-sonnet-5.5', 'x-bifrost-routing-info-is-fallback': 'true' },
+  ];
   let n = 0;
   const usages = [{ prompt_tokens: 1000, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 0, cache_write_tokens: 990 } },
     { prompt_tokens: 1200, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 990, cache_write_tokens: 150 } }];
-  const litellm = (async () => new Response(`data: {"choices":[]}\n\ndata: ${JSON.stringify({ choices: [], usage: usages[Math.min(n, 1)] })}\n\ndata: [DONE]\n\n`, { headers: {
-    'content-type': 'text/event-stream',
-    'x-litellm-model-api-base': hosts[Math.min(n++, 1)], 'x-litellm-response-cost': '0.0125', 'x-litellm-attempted-fallbacks': n === 2 ? '1' : '0' } }));
+  // Bifrost sends the usage on the finish_reason chunk.
+  const bifrost = (async () => {
+    const i = Math.min(n++, 1);
+    return new Response(`data: {"choices":[{"index":0,"delta":{"content":""},"finish_reason":null}],"usage":null}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: usages[i] })}\n\ndata: [DONE]\n\n`, { headers: {
+      'content-type': 'text/event-stream', 'x-bifrost-request-id': `req-${i}`, 'x-bifrost-routing-info-requested-provider': 'upstream',
+      'x-bifrost-routing-info-requested-model': 'claude-sonnet-5-5', ...routes[i] } });
+  });
   const real = globalThis.fetch;
-  // Only the fake LiteLLM host is faked; MCP and control go to the fake server.
-  globalThis.fetch = ((url: any, init?: any) => String(url).startsWith('http://litellm.test') ? litellm() : real(url, init)) as typeof fetch;
+  // Only the fake Bifrost host is faked; MCP and control go to the fake server.
+  globalThis.fetch = ((url: any, init?: any) => String(url).startsWith('http://bifrost.test') ? bifrost() : real(url, init)) as typeof fetch;
   try {
     const h = harness([{ tools: [{ name: 'order_get', input: { order_id: ORDER } }] }, { text: 'ok' }]);
     const createModel = (h.runner as any).llm.createModel;
     (h.runner as any).llm.createModel = (o: any) => {
       const model = createModel(o);
       const stream = model.stream.bind(model);
-      model.stream = async function* (...args: any[]) { await (await o.fetch('http://litellm.test/v1/chat/completions')).text(); yield* stream(...args); };
+      model.stream = async function* (...args: any[]) { await (await o.fetch('http://bifrost.test/v1/chat/completions')).text(); yield* stream(...args); };
       return model;
     };
     const run = h.start();
     await run.done;
     const usage = run.bodies('usage');
-    assert.deepEqual(usage.map(u => [u.provider, u.cost_usd]), [['api.provider-a.test', 0.0125], ['api.provider-b.test', 0.0125]]);
+    // Cost is tokens × the run's price: cache reads at their own price, cache writes (null) at the input price.
+    assert.deepEqual(usage.map(u => [u.provider, u.cost_usd]), [['upstream', 0.0022], ['openrouter', 0.000818]]);
     assert.equal(typeof usage[0].first_token_ms, 'number');
     assert.deepEqual(usage.map(u => [u.input_tokens, u.cache_read_tokens, u.cache_write_tokens, u.output_tokens]), [[10, 0, 990, 20], [60, 990, 150, 20]],
       'input_tokens is the prompt less cache reads and writes');
     assert.deepEqual(run.bodies('context.meter').map(m => m.used_tokens), [1020, 1220], 'the meter counts the whole prompt');
-    assert.deepEqual(run.bodies('model.switched'), [{ from_provider: 'api.provider-a.test', to_provider: 'api.provider-b.test', reason: 'fallback after 1 failed attempt(s)' }]);
+    assert.deepEqual(run.bodies('model.switched'), [{ from_provider: 'upstream', to_provider: 'openrouter', from_model: 'claude-sonnet-5-5',
+      to_model: 'anthropic/claude-sonnet-5.5', reason: 'fallback' }]);
     const end = run.end().usage;
-    assert.equal(end.cost_usd, 0.025);
+    assert.equal(end.cost_usd, 0.003018);
     assert.deepEqual([end.input_tokens, end.cache_read_tokens, end.cache_write_tokens, end.output_tokens], [70, 990, 1140, 40]);
-    assert.equal(end.provider, 'api.provider-b.test');
+    assert.equal(end.provider, 'openrouter');
     assert.equal(typeof end.first_token_ms, 'number');
+    assert.deepEqual([run.end().state.last_provider, run.end().state.last_model], ['openrouter', 'anthropic/claude-sonnet-5.5']);
   } finally { globalThis.fetch = real; }
 }
 

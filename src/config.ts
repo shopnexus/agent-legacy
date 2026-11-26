@@ -21,9 +21,11 @@ const env = z
     // --- `npm run chat` only: the console member the CLI asks as ---
     CLI_MEMBER_ID: str(),
     CLI_MEMBER_ROLE: z.enum(['moderator', 'admin']).default('moderator'),
+    // The gateway the CLI's run uses: a Bifrost virtual key and a provider/model.
+    CLI_GATEWAY_KEY: str(),
+    CLI_GATEWAY_MODEL: str('upstream/claude-sonnet-5-5'),
 
     // --- Agent Model ---
-    AGENT_MODEL_ID: str(),
     AGENT_MAX_TOKENS: int(4096),
     AGENT_THINKING_BUDGET: int(0), // >0 enables extended thinking
     AGENT_TOOL_OUTPUT_CAP: int(20000),
@@ -39,9 +41,8 @@ const env = z
     // --- MCP server: server's /mcp; its origin also serves the control endpoint ---
     MCP_SERVER_URL: str(),
 
-    // --- LiteLLM Proxy Gateway ---
-    LITELLM_BASE_URL: str(),
-    LITELLM_API_KEY: str(),
+    // --- Bifrost's OpenAI-compatible endpoint; each run brings its key and model ---
+    GATEWAY_BASE_URL: str(),
   })
   .parse(process.env);
 
@@ -56,10 +57,11 @@ export const config = Object.freeze({
   cli: {
     member_id: env.CLI_MEMBER_ID,
     member_role: env.CLI_MEMBER_ROLE,
+    gateway_key: env.CLI_GATEWAY_KEY,
+    gateway_model: env.CLI_GATEWAY_MODEL,
   },
 
   model: {
-    id: env.AGENT_MODEL_ID,
     max_tokens: env.AGENT_MAX_TOKENS,
     thinking_budget: env.AGENT_THINKING_BUDGET,
   },
@@ -79,8 +81,7 @@ export const config = Object.freeze({
     url: env.MCP_SERVER_URL,
   },
 
-  litellm: {
-    base_url: env.LITELLM_BASE_URL,
-    api_key: env.LITELLM_API_KEY,
+  gateway: {
+    base_url: env.GATEWAY_BASE_URL,
   },
 });
