@@ -1,16 +1,16 @@
 # ShopNexus Agent
 
-The console agent runtime: a NestJS service that runs one segment of a console turn per request. A segment runs a Strands agent loop on a LiteLLM model, reads data only through server's MCP server, and streams what happened back in the response as NDJSON. The agent has no database and no Redis. server owns conversations, turns, events, tool calls, documents, skills and stats, serves every console endpoint, and stores what the stream carries.
+The console agent runtime: a NestJS service that runs one segment of a console turn per request. A segment runs a Strands agent loop on a model behind the Bifrost gateway, reads data only through server's MCP server, and streams what happened back in the response as NDJSON. The agent has no database and no Redis. server owns conversations, turns, events, tool calls, documents, skills and stats, serves every console endpoint, and stores what the stream carries.
 
 The agent has no tool that changes data; members carry out every action in the console (BR-MOD-03). The service has no public host: server is its only caller, on the internal network.
 
 ## Runtime flow
 
 1. `ServiceTokenGuard` compares the bearer token with `AGENT_SERVICE_TOKEN` in constant time. A missing or wrong token gets 401. An empty `AGENT_SERVICE_TOKEN` refuses every request.
-2. The kill switches (`FEATURE_ALL_AGENT`, `FEATURE_LLM`) refuse a run with 503, and a malformed body or `agent_config` gets 400. Both happen before the stream starts.
+2. The kill switches (`FEATURE_ALL_AGENT`, `FEATURE_LLM`) refuse a run with 503, and a malformed body, `agent_config` or `gateway`, or a missing `gateway`, gets 400. Both happen before the stream starts.
 3. The response is `200` with `Content-Type: application/x-ndjson`. Each line is written and flushed as the run goes. If server closes the request, the segment aborts.
 4. A new MCP client connects to `MCP_SERVER_URL` for the segment with `Authorization: Bearer AGENT_MCP_TOKEN` and `X-Console-Member`, so server checks the member on every tool call. Only tools the server marks `readOnlyHint` and that `agent_config.tools` allows are given to the agent. Each call has a time limit and is retried on a timeout or a dropped connection.
-5. The agent runs on the alias in `agent_config.alias` (else `AGENT_MODEL_ID`) with `user=<member id>` on every LiteLLM call, so LiteLLM applies the member's end-user budget. The system prompt is the built-in prompt (role, subject, the records the conversation mentions, the moderation and support rules), the output-tool rules, `agent_config.instructions` and the skill's prompt when the request names one.
+5. The agent calls Bifrost at `GATEWAY_BASE_URL` with the request's `gateway`: its virtual key as the bearer, `gateway.model` as the model and `gateway.fallbacks` as Bifrost's fallbacks. The key, the model, its budget and rate limits belong to the server's agent settings; the agent keeps no key of its own. The system prompt is the built-in prompt (role, subject, the records the conversation mentions, the moderation and support rules), the output-tool rules, `agent_config.instructions` and the skill's prompt when the request names one.
 6. The model shapes the run through output tools: `begin_step` / `end_step`, `answer`, `write_document` and `ask_user`. Their arguments are checked by schema; an invalid call goes back to the model as a tool error.
 7. Before each model call the runner writes a checkpoint, gives the model any steering messages, and compacts the context when the last call used more than 80 % of the window. It polls server for pause, stop and steering about once a second.
 8. The segment ends with an answer (`SUCCEEDED`), a pause (`PAUSED`), questions for the member (`AWAITING_INPUT`) or a failure (`FAILED`, `TIMED_OUT`). The last line is `end`.
@@ -31,6 +31,12 @@ The agent has no tool that changes data; members carry out every action in the c
   "subject": { "kind": "ticket", "id": "uuid" },       // optional; ticket, report_case or account
   "mentions": [{ "kind": "order", "id": "uuid" }],     // optional, at most 20; ticket, account, order, listing, report_case or document
   "agent_config": { },                                 // optional, see Configuration
+  "gateway": {                                         // required on every segment
+    "key": "sk-bf-…",                                  // the console agent's Bifrost virtual key; never logged or stored
+    "model": "upstream/claude-sonnet-5-5",             // provider/model
+    "fallbacks": [],                                   // provider/model, tried in order
+    "price": { "input": 2e-6, "output": 1e-5, "cache_read": null, "cache_write": null }   // USD per token; null is the input price
+  },
   "skill": { "id": "uuid", "name": "...", "prompt": "..." },   // optional
   "history": [ ],                                      // new: prior terminal turns, oldest first
   "state": { },                                        // resume: the last checkpoint server stored
@@ -40,6 +46,8 @@ The agent has no tool that changes data; members carry out every action in the c
   "control_after": 123                                 // the input seq this segment reads control after
 }
 ```
+
+`gateway` comes from the server with every segment, a resume included, and is never written to the state or any line. The key is held so that its JSON, string and inspect forms read `[redacted]`, and the logs drop any value that contains it.
 
 `mentions` are the records the members mentioned in the conversation's questions, the current turn's first, by kind and id only. The console's labels for them stay on the server, so the prompt takes no text a member typed.
 
@@ -135,10 +143,12 @@ A `FAILED` or `TIMED_OUT` turn is continuable when it is the conversation's late
 ## Context and usage
 
 - After each model call `context.meter` reports the call's input plus output tokens against `agent_config.limits.context_window` (default `AGENT_CONTEXT_WINDOW`). Past 80 % the runner summarises everything before the last assistant message with the same model, replaces it with one user message holding the summary and the member's question, and writes `context.compacting` and `context.compacted`.
-- A 429 from LiteLLM that is not a spent budget is waited out at the fetch boundary: the wait comes from `reset_at`, `retry-after-ms` or `retry-after` (60 s when none is given), a `rate.waiting {until}` event is written and the same request goes again. A run waits at most three times and at most 90 s each; Stop now and the deadline end a wait.
-- LiteLLM's response headers give each call's cost (`x-litellm-response-cost`), provider (the host of `x-litellm-model-api-base`, else `x-litellm-model-id`) and fallbacks (`x-litellm-attempted-fallbacks`). `model.switched` is written when the provider differs from the previous call's or LiteLLM fell back. The end line's `usage` sums every segment: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `first_token_ms` (the turn's first call) and `provider` (the last).
-- `input_tokens` is uncached input: the prompt less cache reads and writes. The cache counts are read off the streamed response's `usage` (`prompt_tokens_details.cached_tokens` and `cache_write_tokens` or `cache_creation_tokens`, or Anthropic's `cache_read_input_tokens` and `cache_creation_input_tokens`), since the OpenAI provider keeps only prompt and completion tokens. `context.meter` counts the whole prompt.
-- Prompt caching for the `openai/claude-*` deployments is the upstream's own: it caches the prompt prefix (tools, system prompt, messages) with a breakpoint at the end of each request, so a run's next call and the next turn read what the last call wrote. The agent sends no `cache_control`. `npm run test:live-cache` checks it against a LiteLLM.
+- A 429 from Bifrost (`X-Bifrost-Error-Type: policy_rate_limited`, or an upstream's 429 that is not a spent quota) is waited out at the fetch boundary. Bifrost sends no Retry-After, so the wait is `x-bifrost-retry-after-ms`, `retry-after-ms` or `retry-after` when an upstream gave one, else the longest window in the message ("resets every 1m"), else 60 s. A `rate.waiting {until}` event is written and the same request goes again. A run waits at most three times and at most 90 s each; Stop now and the deadline end a wait.
+- A 402 (`policy_budget_exceeded`, the agent's monthly budget, or an upstream out of credit) is a spent budget: it is not retried and the segment ends `FAILED` with `agent_budget`.
+- Bifrost's response headers (`client.extra_fields_placement: "headers"`) give each call's provider (`x-bifrost-routing-info-provider`) and model (`x-bifrost-resolved-model`). A call fell back when the model or provider that served it differs from the one requested (`x-bifrost-routing-info-requested-*`), or Bifrost flags it (`x-bifrost-routing-info-is-fallback`, `x-bifrost-fallback-index`). `model.switched` is written when a call falls back to another model, or a later call is served by another model than the last.
+- Bifrost returns no cost, so each call's `cost_usd` is its tokens × `gateway.price`: uncached input and output at their prices, cache reads and writes at theirs, or at the input price when null. A fallback is priced at the run's price too. The end line's `usage` sums every segment: `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `first_token_ms` (the turn's first call) and `provider` (the last).
+- `input_tokens` is uncached input: the prompt less cache reads and writes. Every count is read off the streamed response's `usage`, which Bifrost puts on the `finish_reason` chunk, where the Strands OpenAI provider does not look (`prompt_tokens_details.cached_tokens` and `cache_write_tokens` or `cache_creation_tokens`, or Anthropic's `cache_read_input_tokens` and `cache_creation_input_tokens`). `context.meter` counts the whole prompt.
+- Prompt caching for the `upstream/claude-*` models is the upstream's own: it caches the prompt prefix (tools, system prompt, messages) with a breakpoint at the end of each request, so a run's next call and the next turn read what the last call wrote. The agent sends no `cache_control`. `npm run test:live-cache` checks it against a Bifrost.
 
 ## Events
 
@@ -146,19 +156,19 @@ server stores each event as `{seq, type, at, …body}` and serves it to the cons
 
 | Type | Body |
 |---|---|
-| `turn.started` | `agent {id, name}`, `model` (the alias), `deadline_s`; written by a `new` segment only |
+| `turn.started` | `agent {id, name}`, `model` (`gateway.model`), `deadline_s`; written by a `new` segment only |
 | `turn.resumed` | `by`: `continue`, `steer` or `input` |
 | `step.started` | `step_id`, `title` |
 | `step.finished` | `step_id`, `summary`, `duration_ms` |
 | `tool.started` | `call_id`, `step_id`, `tool`, `label`, `input` (cut at 2000 characters) |
 | `tool.retry` | `call_id`, `attempt`, `error`, `next_in_ms`, `timeout_ms` |
 | `tool.finished` | `call_id`, `status` (`success`, `failed`, `skipped`), `duration_ms`, `timing {queued, server, db, return}`, `result_summary`, `source_ids`, `sources` |
-| `model.switched` | `from_provider`, `to_provider`, `reason` |
+| `model.switched` | `from_provider`, `to_provider`, `from_model`, `to_model` (models without the provider), `reason` (`fallback`, or `changed` for a later call served by another model, such as the primary again) |
 | `thinking` | `summary`, `duration_ms` |
 | `text.delta` | `delta`; deltas are merged about every 120 ms or 400 characters |
 | `block` | `block`: one answer block |
 | `clarify` | `questions` |
-| `usage` | `input_tokens` (uncached), `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `provider`, `first_token_ms` |
+| `usage` | `input_tokens` (uncached), `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd` (tokens × `gateway.price`), `provider` (Bifrost's provider name), `first_token_ms` |
 | `steer.read` | `steer_id`, `step_id` (the open step, or null), `step_number` |
 | `turn.pausing` | `steps_done`, `reason` (`member`, `stop_now`) |
 | `turn.paused` | `steps_done`, `reason` |
@@ -177,7 +187,7 @@ Refusals before the stream starts are `{code}`:
 
 | Status | Code | When |
 |---|---|---|
-| 400 | `bad_request` | malformed body, `agent_config`, history or resume state, or an empty question |
+| 400 | `bad_request` | malformed body, `agent_config`, `gateway`, history or resume state, a missing `gateway`, or an empty question |
 | 401 | `unauthorized` | the token is missing or wrong, or `AGENT_SERVICE_TOKEN` is empty |
 | 503 | `agent_unavailable` | a kill switch is off |
 | 500 | `internal` | anything else |
@@ -193,8 +203,7 @@ See `.env.example` and `src/config.ts` for every setting.
 | `AGENT_SERVICE_TOKEN` | empty (refuse all) | Token server sends on `POST /runs` |
 | `AGENT_MCP_TOKEN` | empty (no MCP) | Token sent to server's MCP and control endpoint |
 | `MCP_SERVER_URL` | empty (no MCP) | server's `/mcp` endpoint; its origin serves the control endpoint |
-| `AGENT_MODEL_ID` | empty | LiteLLM alias when `agent_config.alias` is absent, `console-agent` |
-| `LITELLM_BASE_URL`, `LITELLM_API_KEY` | empty | LiteLLM's OpenAI-compatible endpoint and key |
+| `GATEWAY_BASE_URL` | empty | Bifrost's OpenAI-compatible endpoint, `http://bifrost:8080/v1`; the key and model come with each run |
 | `AGENT_TURN_DEADLINE_MS` | 60000 | Deadline per segment when `agent_config.limits.deadline_s` is absent |
 | `AGENT_CONTEXT_WINDOW` | 128000 | Context window when `agent_config` gives none |
 | `AGENT_TOOL_TIMEOUT_MS` | 20000 | Time limit per tool attempt |
@@ -207,29 +216,32 @@ See `.env.example` and `src/config.ts` for every setting.
 | `AGENT_TOOL_OUTPUT_CAP` | 20000 | Tool output kept in context; the rest pages through `read_output` |
 | `FEATURE_ALL_AGENT`, `FEATURE_LLM` | on | `false` refuses every run with 503 |
 | `CLI_MEMBER_ID`, `CLI_MEMBER_ROLE` | empty, `moderator` | The member `npm run chat` asks as |
+| `CLI_GATEWAY_KEY`, `CLI_GATEWAY_MODEL` | empty, `upstream/claude-sonnet-5-5` | The virtual key and model `npm run chat` sends as its `gateway` (price zero) |
 
-`agent_config` is `{id?, name?, alias?, instructions?, instructions_version?, tools?: string[], limits?: {deadline_s (10 to 300), max_model_calls, context_window, tool_timeout_s, tool_attempts, max_tokens}}`. Unknown keys are dropped; a value out of range is 400. Without `MCP_SERVER_URL` or `AGENT_MCP_TOKEN` every run ends `FAILED` with `agent_unavailable`.
+`agent_config` is `{id?, name?, instructions?, instructions_version?, tools?: string[], limits?: {deadline_s (10 to 300), max_model_calls, context_window, tool_timeout_s, tool_attempts, max_tokens}}`. Unknown keys (the old `alias` among them) are dropped; a value out of range is 400. Without `MCP_SERVER_URL` or `AGENT_MCP_TOKEN` every run ends `FAILED` with `agent_unavailable`.
 
 ## Local setup
 
-The agent has no compose file of its own. It runs on the stack's LiteLLM and server's MCP, from the umbrella's `docker-compose.yml` or the cluster.
+The agent has no compose file of its own. It runs on the stack's Bifrost and server's MCP, from the umbrella's `docker-compose.yml` or the cluster.
 
 ```bash
 npm install
 cp .env.example .env
-# Set AGENT_SERVICE_TOKEN, AGENT_MCP_TOKEN, MCP_SERVER_URL and the LiteLLM settings to the stack's.
+# Set AGENT_SERVICE_TOKEN, AGENT_MCP_TOKEN, MCP_SERVER_URL and GATEWAY_BASE_URL to the stack's,
+# and CLI_GATEWAY_KEY to the console agent's virtual key (Bifrost's UI, Virtual keys).
 npm run start:dev
 npm run chat -- "Có bao nhiêu ticket đang mở?"
 ```
 
-`AGENT_MODEL_ID` must name a model in the stack's LiteLLM; in the cluster `console-agent` routes to `claude-sonnet-5-5` with a daily budget. `npm run chat` posts one `new` run to the agent on `PORT` as `CLI_MEMBER_ID` and prints its events and end line. It calls the real model and MCP, which may cost money. Without server's control endpoint the polls fail and the run goes on without pause, stop or steering.
+The server sends the console agent's key, model, fallbacks and price with every run; its reconciler creates the key in Bifrost. `npm run chat` posts one `new` run to the agent on `PORT` as `CLI_MEMBER_ID` and prints its events and end line. It calls the real model and MCP, which may cost money. Without server's control endpoint the polls fail and the run goes on without pause, stop or steering.
 
 ```bash
 curl -N -X POST http://localhost:3000/runs \
   -H "Authorization: Bearer $AGENT_SERVICE_TOKEN" -H 'Content-Type: application/json' \
   -d '{"turn_id":"0193a3b0-0000-7000-8000-0000000000a1","conversation_id":"0193a3b0-0000-7000-8000-0000000000b1",
        "member":{"id":"0193a3b0-0000-7000-8000-000000000001","role":"moderator"},"mode":"new",
-       "question":"Tóm tắt ticket này","agent_config":{"alias":"console-agent"}}'
+       "question":"Tóm tắt ticket này",
+       "gateway":{"key":"'"$CLI_GATEWAY_KEY"'","model":"upstream/claude-sonnet-5-5","price":{"input":2e-6,"output":1e-5}}}'
 ```
 
 ## Components
@@ -241,7 +253,7 @@ curl -N -X POST http://localhost:3000/runs \
 | `src/agent` | System prompt, tool call rows, output cap, the invoke time limit |
 | `src/memory` | History from the request's prior turns |
 | `src/mcp` | The per-segment MCP client to server |
-| `src/llm` | The LiteLLM model per run, budget detection and retry, the fetch that reads LiteLLM's headers and waits out rate limits |
+| `src/llm` | The model per run on Bifrost, budget detection and retry, the fetch that reads Bifrost's headers and usage, prices each call and waits out rate limits |
 | `src/guardrails` | Kill switches, loop detector, audit log, PII masking |
 | `src/http` | `{code}` errors |
 
@@ -251,10 +263,10 @@ curl -N -X POST http://localhost:3000/runs \
 npm run build
 npm run typecheck
 npm test                        # offline suites
-npm run test:live-cache         # live and billed; skips unless LIVE_LITELLM_URL and LIVE_LITELLM_KEY are set
+npm run test:live-cache         # live and billed; skips unless LIVE_GATEWAY_URL and LIVE_GATEWAY_KEY are set (LIVE_GATEWAY_MODEL optional)
 ```
 
-`npm test` runs offline with a scripted model, a fake server on 127.0.0.1 (an MCP server with read-only and write tools, and the control endpoint) and an in-memory line collector. It covers the service token, `/healthz`, the 400 and 503 refusals, the NDJSON framing and the end line, a closed request aborting the segment and the body limit. Runs cover steps, citation numbering, tool call rows, answer validation, documents and versions, tool retry and time limits, `ask_user` and resume with answers, pause and resume, steering while running and through resume with steer ids read once, control polling from `control_after`, Stop now, `running: false`, the budget stop and the other outcomes, the deadline, compaction, LiteLLM headers and usage totals, `text.delta` merging and history conversion. Other suites cover rate-limit waits and `user=` at the LiteLLM boundary, LiteLLM's budget error through the OpenAI provider, the MCP headers and read-only filter, and the system prompt.
+`npm test` runs offline with a scripted model, a fake server on 127.0.0.1 (an MCP server with read-only and write tools, and the control endpoint) and an in-memory line collector. It covers the service token, `/healthz`, the 400 and 503 refusals (a missing `gateway` among them), the NDJSON framing and the end line, a closed request aborting the segment and the body limit. Runs cover steps, citation numbering, tool call rows, answer validation, documents and versions, tool retry and time limits, `ask_user` and resume with answers, pause and resume, steering while running and through resume with steer ids read once, control polling from `control_after`, Stop now, `running: false`, the budget stop and the other outcomes, the deadline, compaction, Bifrost headers, fallbacks, cost from price and usage totals, `text.delta` merging and history conversion. Other suites cover the key, model and fallbacks on the wire, rate-limit waits and the 402 at the Bifrost boundary, Bifrost's budget refusal through the OpenAI provider, the key's redaction, the MCP headers and read-only filter, and the system prompt.
 
 ## Operational limits
 
